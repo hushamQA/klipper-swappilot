@@ -112,7 +112,8 @@ class MRH(BaseHTTPRequestHandler):
                 "virtual_sdcard": {"progress": 0.34, "file_position": st["virtual_sdcard"]["file_position"]}, "pause_resume": dict(st["pause_resume"]),
                 "webhooks": {"state": MR["klippy"]}, "extruder": dict(st["extruder"]), "heater_bed": {"temperature": 79.6, "target": 80.0 if s.target else 0.0},
                 "gcode_macro COLOR_SWAP": dict(st["gcode_macro COLOR_SWAP"]),
-                "gcode_macro _COLOR_SWAP_CFG": dict(st["gcode_macro _COLOR_SWAP_CFG"])}}})
+                "gcode_macro _COLOR_SWAP_CFG": dict(st["gcode_macro _COLOR_SWAP_CFG"]),
+                **({"gcode_macro TIMELAPSE_PARK_FRAME": {"every": 1}} if "TIMELAPSE_PARK_FRAME" in s.macros else {})}}})
         elif u.path.startswith("/server/files/gcodes/"):
             fn = unquote(u.path[len("/server/files/gcodes/"):])
             data = MR.get("files", {}).get(fn)
@@ -170,6 +171,8 @@ class MRH(BaseHTTPRequestHandler):
             q = parse_qs(u.query)
             if "enabled" in q:
                 MR["tl"]["enabled"] = q["enabled"][0] == "true"
+            if "mode" in q:
+                MR["tl"]["mode"] = q["mode"][0]
             self.reply({"result": dict(MR["tl"])})
         elif u.path == "/printer/firmware_restart":
             MR["restart"] += 1
@@ -966,6 +969,49 @@ bot.status = real_status
 B.shutil.which = real_which
 open(os.path.join(d, "tl.conf"), "w").write("[bot]\ntoken: 1:A\nchat_id: 7\ntimelapse_video: off\n")
 check("timelapse_video is read from cs_telegram.conf", B.load_config(os.path.join(d, "tl.conf"), "/nonexistent")["timelapse_video"] == "off")
+
+# ---------------------------------------------------------------- v1.10: smooth / fast timelapse, park spot
+PARK = os.path.join(BASE, "FLSUN_V400", "timelapse_park.cfg")
+if not os.path.exists(PARK):
+    PARK = os.path.join(BASE, "..", "v400-camera", "timelapse_park.cfg")
+MR["tl"] = {"enabled": True, "autorender": True, "mode": "hyperlapse"}
+MR["tl_files"] = []
+bot.tl_at, bot.cam_checked = 0, 0
+check("no timelapse_park.cfg: no Smooth / Fast and no Park spot", not [x for x in panel_labels() if "Mode:" in x or "Park spot" in x], panel_labels())
+old_sim = MR["sim"]
+sp = Sim([MACROS, CS, PARK], kin="delta"); sp.fire("_CS_BOOT"); sp.pstate, sp.target, sp.pos = "standby", 0.0, [0.0, 0.0, 400.0]
+MR["sim"] = sp
+check("park file installed, hyperlapse: Mode: Fast and Park spot", "Mode: Fast" in panel_labels() and "Park spot" in panel_labels()
+      and "⚡ Fast" in bot.panel()[0], panel_labels())
+n = len(TG["calls"])
+tap("m:tl_mode", msg_id=bot.panel_msg)
+check("Mode button: Moonraker switched to layer macro (smooth), the tap says so",
+      wait(lambda: MR["tl"]["mode"] == "layermacro" and answered(n, "Smooth timelapse")))
+check("the panel now says Smooth", "Mode: Smooth" in panel_labels() and "✨ Smooth" in bot.panel()[0], panel_labels())
+n = len(TG["calls"])
+tap("m:park", msg_id=bot.panel_msg)
+check("Park spot: the printer window is opened and mirrored here", wait(lambda: "TIMELAPSE_PARK_SETUP" in MR["scripts"] and last_window()[1] is not None
+      and "park spot" in last_window()[1]["text"]), MR["scripts"][-3:])
+m, w = last_window()
+check("the park window: four sides, Higher / Lower, Default, Done", all(any(lbl in x["text"] for x in buttons(w)) for lbl in
+      ("Back", "Front", "Left", "Right", "Higher", "Lower", "Default", "Done")), [x["text"] for x in buttons(w)])
+n = len(TG["calls"])
+tap(find(w, "Left"), msg_id=bot.win_msg)
+check("Left: the head goes there, it is saved", wait(lambda: sp.saved.get("tl_park", {}).get("x") == -120.0) and sp.minz >= 100.0, sp.saved)
+check("Left: a photo to check the spot follows", wait(lambda: any("Park spot: Left" in p["caption"] for p in photos(n)), 4), photos(n))
+m, w = last_window()
+tap(find(w, "Done"), msg_id=bot.win_msg)
+check("Done: the window is closed here too", wait(lambda: "Closed" in (last_window()[1] or {}).get("text", ""), 4))
+sp.pstate = "printing"
+check("while printing: no Park spot button (Mode stays)", "Park spot" not in panel_labels() and "Mode: Smooth" in panel_labels(), panel_labels())
+n = len(TG["calls"])
+tap("m:park", msg_id=bot.panel_msg)
+check("while printing: an old Park spot tap does nothing", wait(lambda: answered(n, "Not while a print runs")) and MR["scripts"].count("TIMELAPSE_PARK_SETUP") == 1)
+sp.pstate = "standby"
+MR["tl"]["enabled"] = False; bot.tl_at = 0
+check("timelapse OFF: no Mode button (Park spot stays, to set it up)", wait(lambda: (setattr(bot, "tl_at", 0) or True) and "Mode: Smooth" not in panel_labels() and "Park spot" in panel_labels()), panel_labels())
+MR["sim"] = old_sim
+MR["tl"] = None; bot.tl_at = 0
 
 bot.cfg["camera"] = "off"
 bot.cam_checked = 0

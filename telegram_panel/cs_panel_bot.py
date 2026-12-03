@@ -28,6 +28,10 @@ Runs on the printer next to Moonraker. Python 3.7+, standard library only.
     🎥 Video records a few seconds of the live camera (ffmpeg on the printer) and sends it.
     With moonraker-timelapse: 🎬 Timelapse ON / OFF on the panel, the video of a complete
     print is sent by itself, and 🎞 Last timelapse sends the newest one again.
+  * Smooth timelapse (v1.10, with timelapse_park.cfg): ✨ Smooth / ⚡ Fast switches the
+    timelapse between one picture per layer with the head parked out of the picture
+    (about 3 s per layer) and the hyperlapse (no extra print time). 📍 Park spot opens
+    the printer's park spot window here; each side tapped sends a photo to check.
   * Only ONE chat may use the bot (chat_id). Everybody else is ignored.
   * There is no way to type G-code: buttons only.
 
@@ -49,7 +53,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-VERSION = "1.9"
+VERSION = "1.10"
 # The fixed bar of keys at the bottom of the chat (Telegram's "reply keyboard"). It takes
 # the place of the phone keyboard and stays there however many messages arrive, so the
 # controls never scroll away. KEYBOARD_VER changes when the layout does, so it is re-sent.
@@ -288,6 +292,7 @@ class Bot:
         self.tl = None                # moonraker-timelapse settings (None = not installed)
         self.tl_at = 0
         self.tl_last = None           # the newest timelapse video
+        self.park_until = 0           # the park spot window is mirrored here until then (v1.10)
 
     # ------------------------------------------------------------ network
     def tg(self, method, timeout=35, **params):
@@ -504,6 +509,20 @@ class Bot:
         log("timelapse", "on" if on else "off")
         return "Timelapse ON - a video at the end of each print" if on else "Timelapse OFF"
 
+    def tl_mode(self):
+        """✨ Smooth (layer macro: one picture per layer, head parked) <-> ⚡ Fast (hyperlapse)."""
+        tl = self.tl_settings(fresh=True)
+        if not tl:
+            return "Timelapse is not installed"
+        smooth = tl.get("mode") != "layermacro"
+        try:
+            self.tl = self.mr("/machine/timelapse/settings?mode=%s" % ("layermacro" if smooth else "hyperlapse"), post=True)
+        except Exception:
+            return "The printer refused that"
+        log("timelapse mode", "smooth" if smooth else "fast")
+        return ("Smooth timelapse: the head waits out of the picture, about 3 s per layer" if smooth
+                else "Fast timelapse: no extra print time, the head moves in the video")
+
     def send_tl(self, v, head):
         """Send one timelapse video. Telegram takes at most 50 MB from a bot."""
         name = v.get("path") or v.get("filename") or ""
@@ -561,7 +580,8 @@ class Bot:
         q = ("/printer/objects/query?print_stats&display_status&virtual_sdcard&pause_resume&webhooks"
              "&extruder=temperature,target&heater_bed=temperature,target"
              "&gcode_macro%20COLOR_SWAP=state,unloaded,slot,material,old_material,cur_material,runout,waited,idle_s,touched,swaps,standby"
-             "&gcode_macro%20_COLOR_SWAP_CFG=auto_continue_min,away_min,auto_unload,notify,tg_panel")
+             "&gcode_macro%20_COLOR_SWAP_CFG=auto_continue_min,away_min,auto_unload,notify,tg_panel"
+             "&gcode_macro%20TIMELAPSE_PARK_FRAME=every")
         try:
             return self.mr(q)["status"]
         except Exception as e:
@@ -683,8 +703,14 @@ class Bot:
             if self.can_clip():
                 kb[0].append({"text": "🎥 Video", "callback_data": "m:video"})
         tl = self.tl_settings() if cam else None
+        park = "gcode_macro TIMELAPSE_PARK_FRAME" in st         # timelapse_park.cfg installed (v1.10)
+        smooth = bool(tl) and park and tl.get("mode") == "layermacro"
         if tl:
-            lines.append("🎬 Timelapse: <b>%s</b>" % ("ON - the video comes here when a print is complete" if tl.get("enabled") else "OFF"))
+            how = ""
+            if park and tl.get("enabled"):
+                how = (" · ✨ Smooth: the head waits out of the picture, about 3 s per layer" if smooth
+                       else " · ⚡ Fast: no extra print time, the head moves in the video")
+            lines.append("🎬 Timelapse: <b>%s</b>%s" % ("ON - the video comes here when a print is complete" if tl.get("enabled") else "OFF", how))
         if self.confirm and time.time() - self.confirm[1] < 30:
             word = {"cancel": "cancel the print", "estop": "EMERGENCY STOP"}.get(self.confirm[0], "do that")
             lines += ["", "❓ <b>Really %s?</b>" % word]
@@ -710,6 +736,13 @@ class Bot:
             if self.tl_last:
                 row.append({"text": "🎞 Last timelapse", "callback_data": "m:tl_last"})
             kb.append(row)
+            row = []
+            if park and tl.get("enabled"):
+                row.append({"text": "✨ Mode: Smooth" if smooth else "⚡ Mode: Fast", "callback_data": "m:tl_mode"})
+            if park and state not in ("printing", "paused") and not paused:
+                row.append({"text": "📍 Park spot", "callback_data": "m:park"})
+            if row:
+                kb.append(row)
         kb.append([{"text": "🛑 Emergency stop", "callback_data": "m:estop"}])
         return "\n".join(lines), {"inline_keyboard": kb}
 
@@ -791,6 +824,14 @@ class Bot:
                 note = "Recording %d s of video..." % int(self.cfg.get("clip_s", 10))
         elif what == "tl":
             note = self.tl_switch()
+        elif what == "tl_mode":
+            note = self.tl_mode()
+        elif what == "park":
+            if st.get("print_stats", {}).get("state") in ("printing", "paused"):
+                note = "Not while a print runs"
+            else:
+                self.park_until = time.time() + 900      # mirror the park spot window for this visit
+                self.gcode("TIMELAPSE_PARK_SETUP"); note = "Opening the park spot window"
         elif what == "tl_last":
             threading.Thread(target=self.send_last_tl, daemon=True).start()
             note = "Sending the last timelapse..."
@@ -857,11 +898,16 @@ class Bot:
             # purge, Purge, Re-home...) are for somebody standing at the printer. What can
             # be done about a swap from far away is on the color swap card instead.
             is_settings = bool(every) and all(c.split(" ")[0] in SETTINGS_CMDS for _, c in every)
-            if not (is_settings and time.time() < self.settings_until):
+            # the timelapse park spot window (v1.10), also only when opened from here
+            is_park = bool(every) and all(c.split(" ")[0] == "TIMELAPSE_PARK_SETUP" for _, c in every)
+            if is_park and time.time() < self.park_until:
+                self.park_until = time.time() + 900
+            elif is_settings and time.time() < self.settings_until:
+                self.settings_until = time.time() + 900
+            else:
                 if self.window is not None:
                     self.close_at = time.time() - 2
                 return
-            self.settings_until = time.time() + 900
             rows = []
             for row in b["rows"] + ([b["footer"]] if b["footer"] else []):
                 row = [btn for btn in row if not any(btn[1].startswith(x) for x in AT_PRINTER_ONLY)]
@@ -903,6 +949,7 @@ class Bot:
             log("window closed:", w["title"])
         self.win_msg = None      # the next window is a new message, so the phone rings
         self.settings_until = 0
+        self.park_until = 0
 
     # ------------------------------------------------------------ the color swap card
     def swap_view(self, st):
@@ -1360,7 +1407,12 @@ class Bot:
                 btn = self.window["cmds"][int(idx)] if ok else None
             if btn:
                 log("button:", btn[0])
-                self.gcode(btn[1])
+                if btn[1].startswith("TIMELAPSE_PARK_SETUP") and re.search(r"\b(POS|DZ|RESET)=", btn[1]):
+                    # the head has moved (the macro ends with M400): a photo to check the spot
+                    cap = self.photo_caption("📍 Park spot: %s - is the head out of the picture?" % esc(btn[0]))
+                    self.gcode(btn[1], done=lambda: (time.sleep(0.4), self.photo(cap)))
+                else:
+                    self.gcode(btn[1])
                 note = btn[0]
             else:
                 note = "That window is no longer open."

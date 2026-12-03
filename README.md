@@ -48,6 +48,10 @@ Installation: [`INSTALL.md`](INSTALL.md)
 
 ## Current version
 
+**6.6.4 (2026-12-03)** — `START_PRINT` refuses to start when the runout sensor sees no filament (Klipper only reacts when the filament runs out *during* a print, so a print started empty ran on with no plastic). A sensor switched off is not checked.
+
+**6.6.3 (2026-11-29)** — timelapse park spot window (`TIMELAPSE_PARK_SETUP`, safe for the bed) and Telegram panel 1.10: **✨ Smooth / ⚡ Fast** and **📍 Park spot** with a photo.
+
 **6.6.2 (2026-11-29)** — optional smooth timelapse: one picture per layer with the head parked out of the picture (`FLSUN_V400/timelapse_park.cfg`); timelapse off = no time cost.
 
 **6.6 (2026-11-22)** — the new color starts at once: **Continue...** refills the nozzle with 5 mm of fresh plastic before you cut the strand, unloading is one pull again, and the purge back to the main filament is 20 mm shorter. Every version and its notes: **[Releases](https://github.com/hushamQA/klipper-swappilot/releases)**.
